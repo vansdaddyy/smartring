@@ -1,11 +1,13 @@
 #include "usart_cmd.h"
+#include "led_rgb.h"
+#include "beep.h"
 #include "timer_tick.h"                 /* Delay_ms */
 
 /**
-  * @brief  USART1 字符回显（char 型）
+  * @brief  USART1 上位机控制 + 字符回显（char 型）
   *         工程里没有加入 stm32f10x_usart.c，这里直接操作 USART1 寄存器
   *
-  *         要求：
+  *         回显要求：
   *           1. 收发变量全部用 char 型，不用 uint8_t
   *           2. 输入 1 个字符 -> 输出 1 个字符
   *           3. 一次输入多个字符 -> 只输出最后那一位
@@ -14,7 +16,7 @@
   *           中断里只有一个变量 s_last_ch 当"缓冲区"，新字符直接覆盖旧字符，
   *           所以一串字符收完之后，变量里剩下的天然就是最后一位；
   *           主循环等这一串发完（115200 下连续字符间隔只有约 87us，
-  *           静默 15ms 就认为发完了），再把 s_last_ch 原样发回去。
+  *           静默 15ms 就认为发完了），再把 s_last_ch 原样发回去，然后执行指令。
   *
   *         回车 / 换行不算字符，收到就直接丢掉，
   *         这样串口助手勾了"发送新行"，回显的仍然是最后一个可见字符。
@@ -27,6 +29,7 @@ static volatile char    s_last_ch = 0;      /* 最后收到的那个字符 */
 static volatile uint8_t s_rx_flag = 0;      /* 收到字符的标志 */
 
 static void SendChar(char ch);
+static void CmdExecute(char ch);
 
 /* PA9=TX、PA10=RX，115200 8N1，开接收中断 */
 void UsartCmd_Init(void)
@@ -44,13 +47,13 @@ void UsartCmd_Init(void)
     /* 4. 使能串口 + 发送 + 接收 + 接收非空中断 */
     USART1->CR1 = USART_CR1_UE | USART_CR1_TE | USART_CR1_RE | USART_CR1_RXNEIE;
 
-    /* 5. NVIC：定时器是 2，串口设 3，数值越大优先级越低 */
+    /* 5. NVIC：SysTick 是 0，按键 1，串口设 3，数值越大优先级越低 */
     NVIC_SetPriority(USART1_IRQn, 3);
     NVIC_EnableIRQ(USART1_IRQn);
 
-    /* 6. 上电打一行提示，串口助手能收到就说明链路通了 */
-    UsartCmd_SendString("\r\n=== USART1 echo (char) / 115200 8N1 ===\r\n");
-    UsartCmd_SendString("1 char in -> 1 char out; many chars in -> only the last one\r\n");
+    /* 6. 上电打两行提示，串口助手能收到就说明链路通了 */
+    UsartCmd_SendString("\r\n=== RGB + BEEP CTRL / USART1 115200 8N1 ===\r\n");
+    UsartCmd_SendString("0:off  1:on  2:seven-color  3:beep on  4:beep off\r\n");
 }
 
 /* 串口接收中断：只存字符，不发送 */
@@ -72,7 +75,7 @@ void USART1_IRQHandler(void)
     }
 }
 
-/* 主循环里调用：等这一串字符收完，把最后一位回显出去 */
+/* 主循环里调用：等这一串字符收完，回显最后一位，再执行指令 */
 void UsartCmd_Process(void)
 {
     char    ch;
@@ -101,7 +104,38 @@ void UsartCmd_Process(void)
 
     s_rx_flag = 0;
 
-    SendChar(ch);                               /* 回显最后一位 */
+    SendChar(ch);                               /* 先回显最后一位（char 型输出） */
+    CmdExecute(ch);                             /* 再按这个字符执行动作 */
+}
+
+/* 指令解析：数字对应上位机的五个开关 */
+static void CmdExecute(char ch)
+{
+    switch (ch)
+    {
+        case '0':                               /* 灯灭 */
+            RGB_Off();
+            break;
+
+        case '1':                               /* 灯亮 */
+            RGB_On();
+            break;
+
+        case '2':                               /* 七色灯，每色 500ms */
+            RGB_SevenStart();
+            break;
+
+        case '3':                               /* 蜂鸣器响 */
+            BEEP_On();
+            break;
+
+        case '4':                               /* 蜂鸣器不响 */
+            BEEP_Off();
+            break;
+
+        default:                                /* 其它字符只回显，不做动作 */
+            break;
+    }
 }
 
 /* 对外：发一个 char 型字符 */

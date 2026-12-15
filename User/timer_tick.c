@@ -2,67 +2,48 @@
 #include "led_rgb.h"
 
 /**
-  * @brief  时基实现
-  *         工程里没有加入 stm32f10x_tim.c，这里直接操作 TIM2 寄存器
+  * @brief  SysTick 1ms 时基实现
+  *         72MHz 内核时钟，重装值 72000-1，正好 1ms 中断一次，
+  *         七色灯的 500ms 就是靠这个 1ms 累加出来的，不受主循环忙闲影响
   */
 
-#define TICK_PSC        71      /* 72MHz / (71+1) = 1MHz 计数频率 */
-#define TICK_ARR        7999    /* 1MHz / (7999+1) = 125Hz，即 8ms 一次更新中断 */
+#define TICK_LOAD       (72000UL - 1UL)
 
-/* TIM2 配成 8ms 更新中断 */
+static volatile uint32_t s_ms = 0;      /* 开机以来的毫秒数 */
+
 void Tick_Init(void)
 {
-    /* 1. 开 TIM2 时钟（挂在 APB1 上） */
-    RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
+    /* 1. 优先级给最高：七色灯的 500ms 节拍不能被别的中断拖慢 */
+    NVIC_SetPriority(SysTick_IRQn, 0);
 
-    /* 2. 1MHz 计数，计满 8000 个数溢出一次 = 8ms */
-    TIM2->PSC = TICK_PSC;
-    TIM2->ARR = TICK_ARR;
+    /* 2. 重装值 72000，清计数器 */
+    SysTick->LOAD = TICK_LOAD;
+    SysTick->VAL  = 0;
 
-    /* 3. 产生一次更新事件把 PSC/ARR 装进影子寄存器，并清掉这次的标志 */
-    TIM2->EGR = TIM_EGR_UG;
-    TIM2->SR  = (uint16_t)~TIM_SR_UIF;
-
-    /* 4. 只开"更新中断"，不用比较/捕获中断 */
-    TIM2->DIER |= TIM_DIER_UIE;
-
-    /* 5. NVIC：定时器设 2，串口接收设 3，数值越大优先级越低 */
-    NVIC_SetPriority(TIM2_IRQn, 2);
-    NVIC_EnableIRQ(TIM2_IRQn);
-
-    /* 6. 启动计数 */
-    TIM2->CR1 |= TIM_CR1_CEN;
+    /* 3. bit2=内核时钟，bit1=开中断，bit0=使能 */
+    SysTick->CTRL = 0x00000007;
 }
 
-/* TIM2 更新中断：每 8ms 一次，真正干活的地方——把色相往前推并刷新 PWM */
-void TIM2_IRQHandler(void)
+/* SysTick 中断：每 1ms 进来一次 */
+void SysTick_Handler(void)
 {
-    if (TIM2->SR & TIM_SR_UIF)              /* 确认是更新中断 */
-    {
-        TIM2->SR = (uint16_t)~TIM_SR_UIF;   /* 写 0 清除更新标志 */
-        RGB_Step();                         /* 暂停时 RGB_Step 内部会直接返回 */
-    }
+    s_ms++;                 /* 毫秒计数 */
+    RGB_Tick1ms();          /* 七色灯：数满 500 次换下一个颜色 */
 }
 
-/* 用 SysTick 的轮询延时，系统时钟 72MHz */
+uint32_t Tick_GetMs(void)
+{
+    return s_ms;
+}
+
+/* 延时 nms 毫秒：只读计数，不动 SysTick 的配置 */
 void Delay_ms(uint32_t nms)
 {
-    uint32_t temp;
+    uint32_t start = s_ms;
 
-    SysTick->LOAD = 72000 - 1;
-    SysTick->VAL  = 0;
-    SysTick->CTRL = 0x00000005;         /* 内核时钟 + 使能计数 */
-
-    while (nms--)
+    while ((uint32_t)(s_ms - start) < nms)
     {
-        do
-        {
-            temp = SysTick->CTRL;
-        } while ((temp & 0x01) && !(temp & (1 << 16)));
     }
-
-    SysTick->CTRL = 0x00000004;         /* 关闭计数 */
-    SysTick->VAL  = 0;
 }
 
 /*********************************************END OF FILE**********************/

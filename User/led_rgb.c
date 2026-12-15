@@ -1,8 +1,12 @@
 #include "led_rgb.h"
 
 /**
-  * @brief  RGB 彩虹灯驱动实现
+  * @brief  RGB 全彩灯驱动实现（TIM3 三路 PWM + 七色灯）
   *         工程里没有加入 stm32f10x_tim.c，这里直接操作 TIM3 寄存器
+  *
+  *         七色灯：红 橙 黄 绿 青 蓝 紫，每种颜色精准停留 500ms。
+  *         换色节拍由 SysTick 的 1ms 中断提供（RGB_Tick1ms），
+  *         数满 500 次正好 500ms，所以每个颜色都是精准的 500 毫秒。
   */
 
 #define RGB_GPIO_PORT   GPIOB
@@ -14,18 +18,28 @@
 #define RGB_PWM_ARR     255     /* 8 位 PWM 分辨率：0~255 */
 #define RGB_PWM_PSC     71      /* 72MHz / (71+1) = 1MHz 计数频率 */
 
-#define RGB_SPEED_NUM   3       /* 速度档位个数 */
+#define SEVEN_NUM       7       /* 七色灯的颜色个数 */
+#define SEVEN_MS        500     /* 每种颜色停留 500ms */
 
-/* 每次中断色相前进的角度：档位越高，一圈转得越快 */
-static const uint8_t s_step_deg[RGB_SPEED_NUM] = {1, 2, 4};
+/* 七色：红 橙 黄 绿 青 蓝 紫（0~255 的 R/G/B 占空比） */
+static const uint8_t s_seven[SEVEN_NUM][3] =
+{
+    {255,   0,   0},            /* 红 */
+    {255, 127,   0},            /* 橙 */
+    {255, 255,   0},            /* 黄 */
+    {  0, 255,   0},            /* 绿 */
+    {  0, 255, 255},            /* 青 */
+    {  0,   0, 255},            /* 蓝 */
+    {139,   0, 255}             /* 紫 */
+};
 
 /* 中断和主循环都会用到，必须 volatile */
-static volatile uint16_t s_hue       = 0;   /* 当前色相 0~359 */
-static volatile uint8_t  s_run       = 1;   /* 1 = 流动中，0 = 暂停 */
-static volatile uint8_t  s_speed_idx = 1;   /* 速度档位：0 慢 / 1 中 / 2 快 */
-
-static void HSV_To_RGB(uint16_t h, uint8_t s, uint8_t v,
-                       uint8_t *r, uint8_t *g, uint8_t *b);
+static volatile uint8_t  s_seven_on  = 0;   /* 1 = 七色灯正在跑 */
+static volatile uint8_t  s_seven_idx = 0;   /* 当前第几种颜色 0~6 */
+static volatile uint16_t s_seven_ms  = 0;   /* 当前颜色已经停留多少 ms */
+static volatile uint8_t  s_cur_r = 0;       /* 当前三路占空比，用来判断灯亮没亮 */
+static volatile uint8_t  s_cur_g = 0;
+static volatile uint8_t  s_cur_b = 0;
 
 /* 三路 PWM 初始化：PB0/PB1 和 PB5 分别作为 TIM3 的 CH3/CH4/CH2 */
 void RGB_Init(void)
@@ -74,100 +88,93 @@ void RGB_Init(void)
 /* 写三路占空比：0 全灭，255 全亮 */
 void RGB_SetColor(uint8_t r, uint8_t g, uint8_t b)
 {
+    s_cur_r = r;
+    s_cur_g = g;
+    s_cur_b = b;
+
     TIM3->CCR2 = r;                     /* CH2 -> PB5 -> R */
     TIM3->CCR3 = g;                     /* CH3 -> PB0 -> G */
     TIM3->CCR4 = b;                     /* CH4 -> PB1 -> B */
 }
 
-/* 色相前进一格：暂停时什么都不做，CCR 保持原值，灯就停在当前颜色 */
-void RGB_Step(void)
+/* 灯亮：三路全开，白光 */
+void RGB_On(void)
 {
-    uint8_t r, g, b;
+    s_seven_on = 0;                     /* 亮灯优先，先把七色灯停掉 */
+    RGB_SetColor(255, 255, 255);
+}
 
-    if (!s_run)
+/* 灯灭：三路全关 */
+void RGB_Off(void)
+{
+    s_seven_on = 0;
+    RGB_SetColor(0, 0, 0);
+}
+
+/* 七色灯：从红色开始，每 500ms 换一种 */
+void RGB_SevenStart(void)
+{
+    s_seven_idx = 0;
+    s_seven_ms  = 0;
+    RGB_SetColor(s_seven[0][0], s_seven[0][1], s_seven[0][2]);
+    s_seven_on  = 1;                    /* 最后再开，避免中断里读到半截状态 */
+}
+
+/* 停七色灯：停在当前颜色上，不灭灯 */
+void RGB_SevenStop(void)
+{
+    s_seven_on = 0;
+}
+
+/* 开 / 停 七色灯，返回 1 表示正在跑 */
+uint8_t RGB_SevenToggle(void)
+{
+    if (s_seven_on)
+    {
+        s_seven_on = 0;
+    }
+    else
+    {
+        RGB_SevenStart();
+    }
+
+    return s_seven_on;
+}
+
+uint8_t RGB_IsSeven(void)
+{
+    return s_seven_on;
+}
+
+/* 灯亮没亮：三路只要有一路不为 0 就算亮 */
+uint8_t RGB_IsLit(void)
+{
+    return (uint8_t)((s_cur_r | s_cur_g | s_cur_b) != 0);
+}
+
+uint8_t RGB_GetSevenIndex(void)
+{
+    return s_seven_idx;
+}
+
+/* SysTick 里每 1ms 调一次：数满 500 次（=500ms）换下一个颜色 */
+void RGB_Tick1ms(void)
+{
+    if (!s_seven_on)
     {
         return;
     }
 
-    s_hue = (uint16_t)((s_hue + s_step_deg[s_speed_idx]) % 360u);
-    HSV_To_RGB(s_hue, 255, 255, &r, &g, &b);
-    RGB_SetColor(r, g, b);
-}
-
-/* 暂停 / 继续 */
-uint8_t RGB_ToggleRun(void)
-{
-    s_run ^= 1;
-    return s_run;
-}
-
-/* 恢复流动（串口发 c 时用） */
-uint8_t RGB_Resume(void)
-{
-    s_run = 1;
-    return s_run;
-}
-
-/* 暂停并停在指定色相（串口发 0~5 时用） */
-uint8_t RGB_HoldHue(uint16_t hue)
-{
-    uint8_t r, g, b;
-
-    s_run = 0;
-    s_hue = (uint16_t)(hue % 360u);
-    HSV_To_RGB(s_hue, 255, 255, &r, &g, &b);
-    RGB_SetColor(r, g, b);
-
-    return s_run;
-}
-
-/* 快一档 */
-uint8_t RGB_NextSpeed(void)
-{
-    s_speed_idx = (uint8_t)((s_speed_idx + 1) % RGB_SPEED_NUM);
-    return s_speed_idx;
-}
-
-/* 慢一档 */
-uint8_t RGB_PrevSpeed(void)
-{
-    s_speed_idx = (uint8_t)((s_speed_idx + RGB_SPEED_NUM - 1) % RGB_SPEED_NUM);
-    return s_speed_idx;
-}
-
-/* 当前档位每 8ms 前进的角度 */
-uint8_t RGB_GetStepDeg(void)
-{
-    return s_step_deg[s_speed_idx];
-}
-
-/* HSV 转 RGB：h 取 0~359，s/v 取 0~255，输出 8 位 R/G/B */
-static void HSV_To_RGB(uint16_t h, uint8_t s, uint8_t v,
-                       uint8_t *r, uint8_t *g, uint8_t *b)
-{
-    uint8_t region, f;
-    uint16_t p, q, t;
-
-    if (h >= 360)
+    if (++s_seven_ms < SEVEN_MS)
     {
-        h %= 360;
+        return;
     }
-    region = h / 60;
-    f = (uint8_t)((h % 60) * 255 / 60);
 
-    p = (uint16_t)v * (255 - s) / 255;
-    q = (uint16_t)v * (255 - (uint16_t)s * f / 255) / 255;
-    t = (uint16_t)v * (255 - (uint16_t)s * (255 - f) / 255) / 255;
-
-    switch (region)
-    {
-        case 0:  *r = v;  *g = t;  *b = p;  break;
-        case 1:  *r = q;  *g = v;  *b = p;  break;
-        case 2:  *r = p;  *g = v;  *b = t;  break;
-        case 3:  *r = p;  *g = q;  *b = v;  break;
-        case 4:  *r = t;  *g = p;  *b = v;  break;
-        default: *r = v;  *g = p;  *b = q;  break;
-    }
+    s_seven_ms  = 0;
+    s_seven_idx = (uint8_t)((s_seven_idx + 1) % SEVEN_NUM);
+    RGB_SetColor(s_seven[s_seven_idx][0],
+                 s_seven[s_seven_idx][1],
+                 s_seven[s_seven_idx][2]);
 }
 
 /*********************************************END OF FILE**********************/

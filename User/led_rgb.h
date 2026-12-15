@@ -8,18 +8,20 @@
   *         硬件：R -> PB5(TIM3_CH2)，G -> PB0(TIM3_CH3)，B -> PB1(TIM3_CH4)
   *         板上是共阳极（公共端接 3V3），引脚输出低电平点亮，CCR 越大越亮
   *
-  *         色相 0~359 循环一周即为一道彩虹，色相步进由 TIM2 中断驱动，
-  *         运行/暂停、速度档位、固定色相都可以用函数从外部改（串口指令就是这么做的）
+  *         七色灯：红 橙 黄 绿 青 蓝 紫，每种颜色精准停留 500ms，
+  *         节拍来自 SysTick 的 1ms 中断（RGB_Tick1ms 每毫秒数一次）
   */
 
-void    RGB_Init(void);                                 /* 初始化三路 PWM，上电全灭 */
-void    RGB_SetColor(uint8_t r, uint8_t g, uint8_t b);  /* 直接写三路占空比 */
-void    RGB_Step(void);                                 /* 色相前进一格并刷新（中断里调用） */
-uint8_t RGB_ToggleRun(void);                            /* 暂停/继续，返回 1=运行 0=暂停 */
-uint8_t RGB_Resume(void);                               /* 恢复流动，返回 1 */
-uint8_t RGB_HoldHue(uint16_t hue);                      /* 暂停并显示指定色相，返回 0 */
-uint8_t RGB_NextSpeed(void);                            /* 快一档，返回档位 0/1/2 */
-uint8_t RGB_PrevSpeed(void);                            /* 慢一档，返回档位 0/1/2 */
-uint8_t RGB_GetStepDeg(void);                           /* 当前每 8ms 前进多少度 */
+void    RGB_Init(void);                     /* 三路 PWM 初始化，上电全灭 */
+void    RGB_SetColor(uint8_t r, uint8_t g, uint8_t b);
+void    RGB_On(void);                       /* 灯亮：三路全开，白光 */
+void    RGB_Off(void);                      /* 灯灭 */
+void    RGB_SevenStart(void);               /* 七色灯从头（红）开始跑 */
+void    RGB_SevenStop(void);                /* 停七色灯，停在当前颜色 */
+uint8_t RGB_SevenToggle(void);              /* 开关七色灯，返回 1=正在跑 */
+uint8_t RGB_IsSeven(void);                  /* 1 = 七色灯正在跑 */
+uint8_t RGB_IsLit(void);                    /* 1 = 灯是亮的 */
+void    RGB_Tick1ms(void);                  /* SysTick 里每 1ms 调一次 */
+uint8_t RGB_GetSevenIndex(void);            /* 当前第几种颜色 0~6 */
 
 #endif /* __LED_RGB_H */
