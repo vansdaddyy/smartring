@@ -26,7 +26,7 @@ void Tick_Init(void)
     /* 4. 只开"更新中断"，不用比较/捕获中断 */
     TIM2->DIER |= TIM_DIER_UIE;
 
-    /* 5. NVIC：定时器优先级设 2，低于按键的 1 */
+    /* 5. NVIC：定时器设 2，串口接收设 3，数值越大优先级越低 */
     NVIC_SetPriority(TIM2_IRQn, 2);
     NVIC_EnableIRQ(TIM2_IRQn);
 

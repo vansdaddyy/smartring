@@ -94,18 +94,51 @@ void RGB_Step(void)
     RGB_SetColor(r, g, b);
 }
 
-/* 按键 KEY1 用：暂停 / 继续 */
+/* 暂停 / 继续 */
 uint8_t RGB_ToggleRun(void)
 {
     s_run ^= 1;
     return s_run;
 }
 
-/* 按键 KEY2 用：速度三档循环 */
+/* 恢复流动（串口发 c 时用） */
+uint8_t RGB_Resume(void)
+{
+    s_run = 1;
+    return s_run;
+}
+
+/* 暂停并停在指定色相（串口发 0~5 时用） */
+uint8_t RGB_HoldHue(uint16_t hue)
+{
+    uint8_t r, g, b;
+
+    s_run = 0;
+    s_hue = (uint16_t)(hue % 360u);
+    HSV_To_RGB(s_hue, 255, 255, &r, &g, &b);
+    RGB_SetColor(r, g, b);
+
+    return s_run;
+}
+
+/* 快一档 */
 uint8_t RGB_NextSpeed(void)
 {
     s_speed_idx = (uint8_t)((s_speed_idx + 1) % RGB_SPEED_NUM);
     return s_speed_idx;
+}
+
+/* 慢一档 */
+uint8_t RGB_PrevSpeed(void)
+{
+    s_speed_idx = (uint8_t)((s_speed_idx + RGB_SPEED_NUM - 1) % RGB_SPEED_NUM);
+    return s_speed_idx;
+}
+
+/* 当前档位每 8ms 前进的角度 */
+uint8_t RGB_GetStepDeg(void)
+{
+    return s_step_deg[s_speed_idx];
 }
 
 /* HSV 转 RGB：h 取 0~359，s/v 取 0~255，输出 8 位 R/G/B */
