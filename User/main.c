@@ -3,11 +3,17 @@
 /**
   * @brief  野火指南者 STM32F103 单文件版
   *         七色灯（SysTick，每色精准 500ms）+ 蜂鸣器 + 按键中断 + 上位机控制
+  *         + DHT11 温湿度：每 1 秒通过 USART1 打印到上位机串口助手
   *
   *         硬件：R/G/B  -> PB5/PB0/PB1（TIM3_CH2/3/4，共阳，低电平点亮）
   *               KEY1   -> PA0(EXTI0)   KEY2 -> PC13(EXTI13)，按下为高电平
   *               BEEP   -> PA8（高电平响，反了就改 BEEP_ON）
+  *               DHT11  -> PE6（U16 接口第 2 脚 DATA，板载 4.7K 上拉；VDD=3V3，GND=GND）
   *               TX/RX  -> PA9/PA10（CH340G，115200 8N1）
+  *
+  *         串口助手设置：115200、8 数据位、无校验、1 停止位
+  *         每隔 1 秒输出一行：Temp: 26 C   Humi: 55 %RH
+  *         传感器没插或读失败输出：DHT11 read error
   *
   *         上位机（char 型，一个字符回一个字符，多个只回最后一位）：
   *               0 灯灭   1 灯亮   2 七色灯   3 蜂鸣器响   4 蜂鸣器不响
@@ -17,6 +23,17 @@
 #define SEVEN_NUM   7           /* 七种颜色 */
 #define SEVEN_MS    500         /* 每种颜色精准 500ms */
 #define BEEP_ON     1           /* 1 = 高电平响，板子反了就改 0 */
+
+/* DHT11 数据线：PE6（原理图 U16 第 2 脚 DATA，R71 4.7K 上拉到 3V3） */
+#define DHT_PIN     6
+#define DHT_LOW()   (GPIOE->BRR  = (1U << DHT_PIN))     /* 拉低 */
+#define DHT_HIGH()  (GPIOE->BSRR = (1U << DHT_PIN))     /* 释放，靠上拉变高 */
+#define DHT_IN()    (((GPIOE->IDR & (1U << DHT_PIN)) != 0) ? 1 : 0)
+
+/* DWT 周期计数器：内核 72MHz，1us = 72 个周期，用来量 DHT11 的微秒脉宽 */
+#define DWT_CTRL_REG     (*(volatile uint32_t *)0xE0001000UL)
+#define DWT_CYCCNT_REG   (*(volatile uint32_t *)0xE0001004UL)
+#define CYCLES_PER_US    72U
 
 /* 七色：红 橙 黄 绿 青 蓝 紫 */
 static const uint8_t s_seven[SEVEN_NUM][3] =
@@ -51,14 +68,22 @@ static void Uart_Init(void);
 static void Uart_Process(void);
 static void Uart_SendChar(char ch);
 static void Uart_SendStr(const char *str);
+static void Uart_SendUInt(uint16_t val);
+static void DHT11_Init(void);
+static uint8_t DHT11_Read(uint8_t *temp, uint8_t *humi);
 
 int main(void)
 {
+    uint8_t  temp;
+    uint8_t  humi;
+    uint32_t last_ms = 0;
+
     RGB_Init();             /* TIM3 三路 PWM，上电全灭 */
     Key_Init();             /* PA8 输出 + PA0/PC13 外部中断 */
     Beep(0);                /* 上电不响 */
     Tick_Init();            /* SysTick 1ms：七色灯节拍 + 延时 */
     Uart_Init();            /* USART1 115200 */
+    DHT11_Init();           /* PE6 单总线 + DWT 微秒计时 */
 
     Uart_SendStr("\r\n=== 0:off 1:on 2:seven 3:beep 4:silence ===\r\n");
 
@@ -66,6 +91,26 @@ int main(void)
     {
         Key_Process();      /* 按键：消抖 + 动作 */
         Uart_Process();     /* 串口：回显最后一位 + 执行指令 */
+
+        /* 每 1 秒读一次 DHT11，温度湿度打印到串口助手 */
+        if ((uint32_t)(s_ms - last_ms) >= 1000)
+        {
+            last_ms = s_ms;
+
+            if (DHT11_Read(&temp, &humi))
+            {
+                Uart_SendStr("Temp: ");
+                Uart_SendUInt(temp);
+                Uart_SendStr(" C   Humi: ");
+                Uart_SendUInt(humi);
+                Uart_SendStr(" %RH\r\n");
+            }
+            else
+            {
+                Uart_SendStr("DHT11 read error\r\n");
+            }
+        }
+
         Delay_ms(1);
     }
 }
@@ -80,6 +125,108 @@ static void Delay_ms(uint32_t nms)
     while ((uint32_t)(s_ms - t) < nms)
     {
     }
+}
+
+/* ------------------------------ DHT11 温湿度 ------------------------------ */
+
+/* PE6 配置成开漏输出（外部 4.7K 上拉，读 IDR 就是读总线电平）；
+   DWT 周期计数器拿来测微秒级高电平宽度，不受 1ms SysTick 影响 */
+static void DHT11_Init(void)
+{
+    RCC->APB2ENR |= RCC_APB2ENR_IOPEEN;
+
+    /* PE6：通用开漏输出 50MHz（CNF=01，MODE=11） */
+    GPIOE->CRL &= ~(0x0FUL << (DHT_PIN * 4));
+    GPIOE->CRL |=  (0x07UL << (DHT_PIN * 4));
+    GPIOE->BSRR = (1U << DHT_PIN);                      /* 空闲释放总线，上拉为高 */
+
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;     /* 开启 DWT */
+    DWT_CYCCNT_REG = 0;
+    DWT_CTRL_REG  |= 1UL;                               /* CYCCNT 开始计数 */
+}
+
+/* 读一次 DHT11：成功返回 1，temp/humi 为整数温度/湿度，失败返回 0 */
+static uint8_t DHT11_Read(uint8_t *temp, uint8_t *humi)
+{
+    uint8_t  buf[5] = {0, 0, 0, 0, 0};
+    uint8_t  i, j;
+    uint32_t start;
+
+    /* 1. 主机拉低 20ms 作为起始信号（DHT11 要求 >=18ms） */
+    DHT_LOW();
+    Delay_ms(20);
+
+    /* 2. 主机释放总线，等 DHT11 应答：80us 低电平 + 80us 高电平 */
+    DHT_HIGH();
+
+    start = DWT_CYCCNT_REG;
+    while (DHT_IN())                        /* 等传感器把总线拉低 */
+    {
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > 100U * CYCLES_PER_US)
+        {
+            return 0;
+        }
+    }
+
+    start = DWT_CYCCNT_REG;
+    while (!DHT_IN())                       /* 应答低电平 80us */
+    {
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > 160U * CYCLES_PER_US)
+        {
+            return 0;
+        }
+    }
+
+    start = DWT_CYCCNT_REG;
+    while (DHT_IN())                        /* 应答高电平 80us */
+    {
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > 160U * CYCLES_PER_US)
+        {
+            return 0;
+        }
+    }
+
+    /* 3. 收 40 位数据：每 bit 先 50us 低电平，再高电平
+         高电平 26~28us 表示 0，70us 表示 1，取 40us 作分界 */
+    for (i = 0; i < 5; i++)
+    {
+        for (j = 0; j < 8; j++)
+        {
+            start = DWT_CYCCNT_REG;
+            while (!DHT_IN())               /* 等 50us 低电平结束 */
+            {
+                if ((uint32_t)(DWT_CYCCNT_REG - start) > 100U * CYCLES_PER_US)
+                {
+                    return 0;
+                }
+            }
+
+            start = DWT_CYCCNT_REG;
+            while (DHT_IN())                /* 量高电平持续多久 */
+            {
+                if ((uint32_t)(DWT_CYCCNT_REG - start) > 120U * CYCLES_PER_US)
+                {
+                    return 0;
+                }
+            }
+
+            buf[i] <<= 1;
+            if ((uint32_t)(DWT_CYCCNT_REG - start) > 40U * CYCLES_PER_US)
+            {
+                buf[i] |= 1;
+            }
+        }
+    }
+
+    /* 4. 校验：前 4 字节之和的低 8 位 == 第 5 字节 */
+    if ((uint8_t)(buf[0] + buf[1] + buf[2] + buf[3]) != buf[4])
+    {
+        return 0;
+    }
+
+    *humi = buf[0];                         /* 湿度整数部分 %RH */
+    *temp = buf[2];                         /* 温度整数部分 ℃ */
+    return 1;
 }
 
 /* ------------------------------ 七色灯 ------------------------------ */
@@ -319,6 +466,30 @@ static void Uart_SendStr(const char *str)
     while (*str)
     {
         Uart_SendChar(*str++);
+    }
+}
+
+/* 发送无符号整数（十进制，不依赖 printf） */
+static void Uart_SendUInt(uint16_t val)
+{
+    char    buf[5];
+    uint8_t n = 0;
+
+    if (val == 0)
+    {
+        Uart_SendChar('0');
+        return;
+    }
+
+    while (val > 0 && n < 5)
+    {
+        buf[n++] = (char)('0' + (val % 10));
+        val /= 10;
+    }
+
+    while (n > 0)
+    {
+        Uart_SendChar(buf[--n]);
     }
 }
 
